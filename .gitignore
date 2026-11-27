@@ -1,0 +1,7 @@
+# LinkedIn / marketing drafts — kept local, not published to the repo
+docs/linkedin/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
