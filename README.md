@@ -9,7 +9,7 @@
 
 A low-latency, cross-DEX **arbitrage searcher for Solana**, built in **Rust**. Two routes
 feed one engine: **orderflow auctions (OFA)**, where position is won by a bid instead of a
-speed race, and, as the **new focus, raw shreds**, read while a block is still being
+speed race, and, as the **current focus, raw shreds**, read while a block is still being
 produced. The engine works out what a trade does to the pools it touches by **running the
 venues' own programs locally**, prices routes with **exact, on-chain-equivalent quoters**,
 and builds **revert-protected, flashloan-capable** transactions. **Backruns and plain
@@ -25,7 +25,7 @@ or landing-rate figures are claimed**.
 1. **Sees** trades early: from shreds before the block is complete, or as orders offered in an auction.
 2. **Predicts** the state each trade leaves behind, by executing it over live account state.
 3. **Searches** the pools that moved for routes that end with more than they started with.
-4. **Builds** one atomic transaction that either makes its minimum or fails.
+4. **Builds** one atomic transaction that either makes its minimum or fails, and runs it whole in the local SVM before sending.
 5. **Sends** it by the route that suits the builder of the next block, or as a bid in the auction.
 6. **Confirms** the result on chain, by signature, and feeds it back into the risk limits.
 
@@ -38,7 +38,7 @@ detection and execution internals) is in **[`docs/ARCHITECTURE.md`](docs/ARCHITE
 flowchart TB
   subgraph SRC["① Order &amp; Market Sources"]
     OFA["Orderflow auction (OFA)<br/>order intake"]
-    SH["Shred stream<br/>raw Turbine packets"]
+    SH["Shred feeds, merged<br/>raw Turbine packets"]
     GY["Account stream<br/>Geyser gRPC · WebSocket fallback"]
   end
   subgraph ING["② Ingestion &amp; Live State"]
@@ -111,6 +111,7 @@ latency matters far less.
 
 ## Low-latency architecture
 
+- **Merged shred feeds:** shreds from more than one source are combined, and the first copy of each is used, so a block fills in as early as any feed allows and one feed's gaps are filled by another.
 - **Early decoding:** a transaction is read as soon as its bytes are contiguous, and missing shreds are rebuilt from erasure codes instead of being waited for.
 - **Small critical sections:** a sharded concurrent price graph with copy-on-write pool states, strict per-account ordering, bounded back-pressured channels, and a single sequential update consumer. Readers keep an unchanged snapshot while writers move on.
 - **Tiered detection:** a pair scan on the pair that changed, plus a periodic negative-cycle search run off-thread, with per-pair memoization and a pruning rule that is proven not to drop routes.
@@ -135,6 +136,7 @@ latency matters far less.
 - **Deterministic capture and replay.** The production pipeline replays a recorded mainnet stream *byte-identically per build*, so a change can be compared offline against real data.
 - **Pre-registered measurement.** Pass bars are written down and frozen before the data is read, and failed results are recorded like passed ones.
 - **Explaining the misses.** Offline tools rebuild who won each opportunity, how they paid and where they sat in the block, and compare that with what this system found.
+- **Two clocks.** How far each shred feed runs behind the leader is measured against the leader's own block timestamps, and our own time from reading a trade to sending is measured stage by stage, so each delay is known and can be worked on separately.
 - **Small, capped live tests**, each approved separately with a fixed loss limit.
 
 ## Supported venues & integrations
@@ -142,19 +144,56 @@ latency matters far less.
 | Layer | Integrations |
 |---|---|
 | Order flow | Orderflow-auction intake (record-only client); shred-reactive detection as the current focus |
-| Market data | Raw Turbine shreds, Geyser gRPC, WebSocket RPC (fallback) |
+| Market data | Raw Turbine shreds from more than one feed, Geyser gRPC, WebSocket RPC (fallback) |
 | DEX venues, native quoters | Raydium AMM v4, Orca Whirlpool, Meteora DLMM, Pump / PumpSwap; Meteora DAMM v2 (built, off) |
 | DEX venues, local execution | Further venues, through their own on-chain programs |
 | Landing | Jito bundles across regions; other builders' bundle routes and direct sends; OFA bid (designed) |
 | Capital | Kamino flashloans, MarginFi flashloans |
 | Transactions | Legacy, v0 + address lookup tables, v1 (SIMD-0385) |
 
+## Performance
+
+Measured in live operation on mainnet, not in a benchmark harness: one 49-minute run on 30
+December 2026, with two shred feeds merged, on a single 8-core rented server in Frankfurt.
+
+| What was measured | Result |
+|---|---|
+| Blocks received complete | **99.7%** of about 13,800 |
+| Last part of a nearby leader's block here, after the leader's own timestamp | **7.6 ms** median, 14.6 ms slowest tenth (4,577 blocks) |
+| Executing a block's transaction locally, in the SVM | **0.26 ms** median (5.1 million) |
+| Pricing a market by running its own on-chain program | **0.22 ms** median, 0.48 ms slowest hundredth (19.2 million) |
+| Sizing a loop and testing its finished transaction whole, before sending | **0.9 ms** median (222,000) |
+| Program executions, sustained | about **8,000 a second** on five cores, roughly 60% busy |
+| Local execution agrees with the chain on whether a trade moved a market | **98.5%** of 2.6 million |
+| Markets watched | about **40,000**, in 31,500 pools across more than 50 venues |
+| Trading loops evaluated | about **3.0 million** in the 49 minutes |
+
+These describe the software, not trading results: no landing rate or profit is claimed.
+
+## Progress in December 2026
+
+**The shred route holds up under real conditions.** In small, capped live tests it has won dozens of small arbitrages on mainnet, in competition with established searchers, while working within clear limits:
+
+- one small rented server, with no stake behind it;
+- shreds received through data providers, not directly from leaders;
+- no access to the auctions that a large share of leaders now run, so it could compete for only part of the blocks.
+
+The tests are small by design, and no landing rate or profitability is claimed. The next steps are aimed at those limits.
+
+What changed in the engine:
+
+- Shreds from more than one feed are merged, first copy first.
+- Every finished transaction is executed whole in the local SVM before it is sent, because venues can pay or refuse differently when several trades share one transaction.
+- Delay is now measured from the leader's block to our send, stage by stage, and that measurement decides what gets worked on next.
+
 ## Where each part stands
+
+_As of 31 December 2026._
 
 | Part | State |
 |---|---|
 | Live state, exact quoters, transaction builder, safety rails | Built and tested |
-| Shred search with local execution | Research engine; in small, capped live tests |
+| Shred search with local execution | Research engine; in small, capped live tests, first arbitrages landed |
 | Builder-aware sending | Research; in small, capped live tests |
 | Meteora DAMM v2, PumpSwap multi-hop swaps | Built, switched off |
 | Liquidation detector (Kamino klend + Scope) | Built, record-only, not running |
@@ -176,7 +215,7 @@ transaction encoding, and landing**, and those are what this repository document
 
 Independent research and engineering project. _Source is private; a scoped technical
 walkthrough is available to partners under NDA._ No profit, revenue, or landing-rate figures
-are claimed here; performance claims are intentionally out of scope.
+are claimed here; the figures under Performance measure the software, not its results.
 
 ---
 

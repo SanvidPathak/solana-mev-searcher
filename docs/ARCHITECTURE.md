@@ -2,7 +2,7 @@
 
 High-level design (HLD) and low-level design (LLD) for a low-latency **Solana MEV /
 cross-DEX arbitrage** engine in **Rust**, fed by two routes: **orderflow auctions (OFA)** and,
-as the new focus, **raw shreds**. The strategy core and all tuning parameters are **abstracted** on purpose (see
+as the current focus, **raw shreds**. The strategy core and all tuning parameters are **abstracted** on purpose (see
 [Abstraction boundary](#abstraction-boundary)); everything shown is the systems engineering
 that makes a **Solana searcher** correct and fast.
 
@@ -35,7 +35,7 @@ arrival time.
 flowchart TB
   subgraph SRC["① Order &amp; Market Sources"]
     OFA["Orderflow auction (OFA)<br/>order intake"]
-    SH["Shred stream<br/>raw Turbine packets"]
+    SH["Shred feeds, merged<br/>raw Turbine packets"]
     GY["Account stream<br/>Geyser gRPC · WebSocket fallback"]
   end
   subgraph ING["② Ingestion &amp; Live State"]
@@ -95,7 +95,7 @@ flowchart TB
 
 | # | Subsystem | Responsibility |
 |---|---|---|
-| ① | Order &amp; market sources | Orderflow-auction order intake; raw Turbine shreds for what is happening now; Geyser gRPC for exact account state, with WebSocket RPC as the fallback path. |
+| ① | Order &amp; market sources | Orderflow-auction order intake; raw Turbine shreds, merged from more than one feed, for what is happening now; Geyser gRPC for exact account state, with WebSocket RPC as the fallback path. |
 | ② | Ingestion &amp; state | Erasure recovery, dedup, strict per-account ordering, coverage and repair, into concurrent live state and an exact deep-state cache. |
 | ③ | Opportunity engine | Local execution of pending trades, pairwise and multi-hop search, exact pricing, scoring by the abstracted strategy core, revert-protected build. |
 | ④ | Execution | Works out who builds the next block and sends by the route, timing and payment form that builder's rules call for, or bids in the orderflow auction. |
@@ -113,7 +113,7 @@ late**: ordering is enforced per account, not by a global clock.
 
 ```mermaid
 flowchart LR
-  SH["UDP shreds"] --> FA["Erasure-set assembly<br/>32:32 Reed–Solomon<br/>checked against the set's Merkle root"]
+  SH["UDP shreds<br/>feeds merged, first copy used"] --> FA["Erasure-set assembly<br/>32:32 Reed–Solomon<br/>checked against the set's Merkle root"]
   FA --> DEC["Transaction decode<br/>as bytes go contiguous"]
   DEC --> OUT["Pending trades<br/>to the shred search"]
   GR["gRPC updates<br/>account · slot"] --> REL["Relevance filter<br/>dataSize + discriminator"]
@@ -133,6 +133,7 @@ flowchart LR
 
 **What's hard here:**
 
+- Combining shred feeds so that each shred counts once, from whichever feed delivered it first, and one feed's losses are covered by another.
 - Reading transactions out of a lossy packet feed early enough to matter: each one is decoded once its own bytes are contiguous, and any 32 of an erasure set's 64 shreds rebuild the missing ones.
 - Handling slots that may carry more than one candidate block since Alpenglow, where an `(account, slot)` pair no longer names a single state. Updates are deduplicated by content, and a separate ledger flags accounts seen in more than one bank.
 - Making sure a late arrival never overwrites newer state, without one global lock on the hot path.
@@ -170,6 +171,7 @@ flowchart LR
 - **State:** one stale or missing account changes the answer, so every account a program reads has to be streamed, or known to be constant.
 - **Order:** several trades can hit one pool in a slot, and each must be executed on the state the previous one left.
 - **Speed:** execution, candidate selection and sizing share a budget of milliseconds, so work is split across cores and ordered by what is most likely to pay.
+- **Whole-transaction test:** venues can charge or refuse differently when several trades share one transaction, so the finished transaction is executed once more, as a whole, before anything is sent.
 - **Honesty:** a local result is only a prediction. It is reconciled with the state that arrives on the account stream, and mismatches are recorded with their cause.
 
 The benefit is reach. A venue is supported once its accounts are understood; its pricing
@@ -262,24 +264,28 @@ Most of the engineering effort goes into knowing what is true.
 
 - **Deterministic replay:** a recorded mainnet stream goes through the production pipeline and gives byte-identical output per build, so two versions can be compared on the same market.
 - **Market census and race audit:** from full blocks, who took each arbitrage, what triggered it, how it paid and where it sat in the block, set against what this system saw at that moment.
-- **Arrival analysis:** kernel-timestamped shreds, joined with the account stream and with block footers, separate network delay from our own.
+- **Arrival analysis:** kernel-timestamped shreds, joined with the account stream and with block footers, separate network delay from our own. Each feed's delay is measured against the leader's own block timestamps, and our own time from reading a trade to sending it is measured stage by stage. The README's Performance section holds the latest figures.
 - **Pre-registration:** pass bars are frozen before the data is read. A window that breaks its own rules is void, and a failed bar is recorded as failed.
 
 ---
 
 ## 3. What is running and what is not
 
+_As of 31 December 2026._
+
 | Part | State |
 |---|---|
 | Live state, exact quoters, transaction builder, safety rails | Built and tested |
-| Shred search with local execution | Research engine; in small, capped live tests |
+| Shred search with local execution | Research engine; in small, capped live tests, first arbitrages landed |
 | Builder-aware sending | Research; in small, capped live tests |
 | Meteora DAMM v2 quoter and builder, PumpSwap multi-hop swaps | Built, switched off |
 | Liquidation detector (Kamino klend + Scope) | Built, record-only, not running |
 | Orderflow-auction route | Intake client built and measured, record-only; bidding not connected yet |
 
-Shreds are the current focus. The orderflow-auction route is kept because it removes the
-speed race altogether: the same engine serves it, and what remains is connecting the bid.
+Shreds are the current focus. In small, capped live tests the route has won arbitrages on
+mainnet against established searchers, despite one small rented server, no stake and no access
+to the auctions many leaders now run. The orderflow-auction route is kept because it removes
+the speed race altogether: the same engine serves it, and what remains is connecting the bid.
 
 ---
 
